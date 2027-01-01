@@ -8,7 +8,7 @@ A desktop fan-made SG-1 dialing simulator built with Python, Pygame and optional
 - Animated three-dimensional opening surge, procedural event horizon, and moving iris blades.
 - Tactile, original DHD artwork with all 39 accurately mapped glyphs; colored selected/locked/hover states and a raised engage dome.
 - Curated offline address archive: nine episode-referenced entries, seven Earth-origin dialable sequences, and explicit reference-only entries for Earth and unverified Dakara. Sources and episode references are displayed in the archive; no bulk fan database was copied.
-- Thirteen original nonmusical stereo effects, including seamless machinery/ambient loops and synchronized opening, iris, and connection sounds. No franchise audio is required or included in the new build.
+- Selectable audio profiles: the original locally available Classic gate effects are preferred, with thirteen original nonmusical Cinematic stereo effects available as an alternative. No sound downloads are performed.
 - Responsive layout, mouse and keyboard controls, simulated 38-minute auto-close and dial history. GPU mode automatically falls back to 2.5D if unsupported.
 
 ## Quick start
@@ -55,7 +55,7 @@ powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
 Notes:
 - The build is `--windowed` (GUI app, no terminal console).
 - Default output is a single-file EXE in `dist/`.
-- Required assets and the free OpenGL runtime are bundled into the EXE; older third-party sound files are excluded.
+- Required assets and the free OpenGL runtime are bundled into the EXE. By default publicly shareable builds exclude the legacy FX. For your own local copy, `-IncludeLocalClassicAudio` includes the ten existing gate effects only; do not redistribute these assets without appropriate rights.
 - Use `-OneDir` if you want a folder build:
   - `powershell -ExecutionPolicy Bypass -File .\build_exe.ps1 -OneDir`
 
@@ -100,12 +100,13 @@ powershell -ExecutionPolicy Bypass -File .\build_installer.ps1
   - `I`: iris; when connected, enter the IDC to reopen (default 314)
   - `Tab`: dial history
   - `M`: mute/unmute audio
+  - `P`: switch Classic / Cinematic sound profiles while the gate is idle
 
 ## Assets and Attribution
 
 - This is a fan-made simulator and not affiliated with MGM or the Stargate IP owners.
 - Asset source details are in `assets/ATTRIBUTION.md`.
-- The cinematic build uses only the original `assets/sounds_cinematic/*.wav` bank; regenerate with `tools/generate_cinematic_sfx.py`. Older audio in the repository is retained locally for historical compatibility, but is not loaded or bundled.
+- The original Cinematic `assets/sounds_cinematic/*.wav` bank can be regenerated with `tools/generate_cinematic_sfx.py`. The app uses the existing Classic gate FX only if all eight core files are available locally; otherwise it falls back to Cinematic. The Classic assets are not fetched or published by the build.
 - SG-1 glyph font is loaded from `assets/fonts/sg1-glyphs.ttf` when present.
 
 ## Logging

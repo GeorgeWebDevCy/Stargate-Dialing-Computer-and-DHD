@@ -302,6 +302,7 @@ def draw_console(app, now):
     for btn in app.aux_controls:
         title=btn.label
         if btn.action=="sound": title="MUTED [M]" if app.audio_muted else "SOUND [M]"
+        if btn.action=="audio_profile": title="CLASSIC [P]" if app.audio.profile=="classic" else "CINEMA [P]"
         if btn.action=="iris" and app.iris_closed:title="SEALED [I]"
         fill=(36,56,60) if btn.rect.collidepoint(pygame.mouse.get_pos()) else (18,34,41)
         frame(s,btn.rect,fill,BORDER,4)

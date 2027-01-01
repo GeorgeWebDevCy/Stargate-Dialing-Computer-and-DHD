@@ -106,6 +106,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "idc_code": "314",
     "screensaver_idle_seconds": 60,
     "sound_pack_dir": "",              # empty = use assets/sounds
+    "audio_profile": "classic",
 }
 
 
@@ -225,8 +226,12 @@ class AppLogger:
 
 
 class GateAudio:
-    def __init__(self, assets: Path) -> None:
+    def __init__(self, assets: Path, profile: str = "classic", classic_dir: Optional[Path] = None) -> None:
         self.enabled = False
+        self.profile = "cinematic"
+        self.classic_available = False
+        self.banks = {}
+        self.base_volumes = {}
         self.sounds: Dict[str, pygame.mixer.Sound] = {}
         self.loop_channel: Optional[pygame.mixer.Channel] = None
         self.loaded_from: Dict[str, str] = {}
@@ -313,6 +318,54 @@ class GateAudio:
         }
         for key, snd in self.sounds.items():
             snd.set_volume(volumes.get(key, 0.70))
+        self.banks["cinematic"] = (self.sounds.copy(), self.loaded_from.copy(), {
+            key: sound.get_volume() for key,sound in self.sounds.items()})
+
+        # Reuse only the existing user's local gate FX. No remote downloads.
+        # The eight baseline names are the actual mappings verified in the previous preview.
+        classic_names = {
+            "press": "symbol_beep.mp3", "engage": "symbol_engaging.mp3",
+            "ring": "ring.mp3", "lock": "chev_lock.mp3", "error": "ring_fail.mp3",
+            "close": "shutdown.mp3", "kawoosh": "kawoosh.mp3",
+            "connected": "sequence_complete.mp3", "iris_open": "iris_open.mp3",
+            "iris_close": "iris_close.mp3",
+        }
+        original_dir = classic_dir or assets / "sounds"
+        classic = self.sounds.copy()
+        classic_sources = self.loaded_from.copy()
+        for key,filename in classic_names.items():
+            path = original_dir / filename
+            if path.is_file():
+                try:
+                    classic[key] = pygame.mixer.Sound(str(path))
+                    classic_sources[key] = "classic/" + filename
+                except pygame.error:
+                    pass
+        required = ("press", "engage", "ring", "lock", "error", "close", "kawoosh", "connected")
+        self.classic_available = all(classic_sources[key].startswith("classic/") for key in required)
+        if self.classic_available:
+            # Preserve the former application's low mechanical ambient and original gain staging.
+            classic["ambient_idle"] = self._hum(55, 58, 3.0, 0.08)
+            classic["ambient_active"] = self._hum(80, 84, 3.0, 0.14)
+            classic["ambient_wormhole"] = self._hum(80, 84, 3.0, 0.14)
+            for key in ("ambient_idle","ambient_active","ambient_wormhole"):
+                classic_sources[key] = "classic/synth_hum"
+            classic_volumes = dict(volumes, ring=.16, ambient_wormhole=.70)
+            self.banks["classic"] = (classic, classic_sources, {
+                key: classic_volumes.get(key,.70) for key in classic})
+        self.select_profile(profile)
+
+    def select_profile(self, requested: str) -> str:
+        if not self.enabled:
+            return self.profile
+        selected = requested if requested in self.banks else "cinematic"
+        self.stop_loop()
+        self.stop_ambient()
+        self.sounds, self.loaded_from, self.base_volumes = self.banks[selected]
+        self.profile = selected
+        for key,sound in self.sounds.items():
+            sound.set_volume(self.base_volumes[key])
+        return selected
 
     def _tone(self, freq: float, seconds: float, volume: float) -> pygame.mixer.Sound:
         sample_rate = 44100
@@ -691,7 +744,8 @@ class StargateApp:
             except pygame.error:
                 self.glyph_chars = ASCII_GLYPH_CHARS
 
-        self.audio = GateAudio(self.assets)
+        custom = str(self.settings.get("sound_pack_dir","")).strip()
+        self.audio = GateAudio(self.assets, str(self.settings.get("audio_profile","classic")), Path(custom) if custom else None)
         self.dhd = DHDWheel(center=(1110, 520), assets=self.assets, font=self.font_sm)
 
         self.known_addresses = KNOWN_ADDRESSES
@@ -777,17 +831,9 @@ class StargateApp:
             close=self.audio.loaded_from.get("close", "missing"),
             connected=self.audio.loaded_from.get("connected", "missing"),
         )
-        # Apply volume settings.
-        vol = float(self.settings.get("volume_master", 1.0))
-        amb = float(self.settings.get("volume_ambient", 1.0))
-        for key, snd in self.audio.sounds.items():
-            base = snd.get_volume()
-            if key.startswith("ambient"):
-                snd.set_volume(min(1.0, base * vol * amb))
-            else:
-                snd.set_volume(min(1.0, base * vol))
-        self.audio_levels = {name: snd.get_volume() for name,snd in self.audio.sounds.items()}
+        # Apply volume settings exactly once per selected sound profile.
         self.audio_muted = False
+        self._apply_audio_settings()
         self.audio.start_ambient("ambient_idle")
         self.gate_room = None
         self.use_3d = False
@@ -799,7 +845,7 @@ class StargateApp:
                 self.logger.info("GPU gate renderer ready", renderer=self.gate_room.renderer)
             except Exception as exc:
                 self.logger.warning("GPU renderer unavailable; retaining 2.5D console", error=str(exc))
-        self.logger.info("Audio bank loaded", cinematic=sum(v.startswith("cinematic/") for v in self.audio.loaded_from.values()))
+        self.logger.info("Audio bank loaded", profile=self.audio.profile, classic_available=self.audio.classic_available, cinematic=sum(v.startswith("cinematic/") for v in self.audio.loaded_from.values()),classic=sum(v.startswith("classic/") for v in self.audio.loaded_from.values()))
 
     def _find_glyph_font_path(self) -> Optional[Path]:
         candidates = [
@@ -1012,9 +1058,9 @@ class StargateApp:
             for i,name in enumerate(QUICK_PRESETS)
         ]
         self.catalog_button = pygame.Rect(p.right-pad-85,p.y+9,85,32)
-        aux_w=(p.width-2*pad-3*gap)//4
+        aux_w=(p.width-2*pad-4*gap)//5
         self.aux_controls=[Button(pygame.Rect(p.x+pad+i*(aux_w+gap),p.bottom-105,aux_w,24),name,action)
-                           for i,(name,action) in enumerate((("IRIS [I]","iris"),("LOG [TAB]","log"),("CAM [F5]","camera"),("SOUND [M]","sound")))]
+                           for i,(name,action) in enumerate((("IRIS [I]","iris"),("LOG [TAB]","log"),("CAM [F5]","camera"),("PACK [P]","audio_profile"),("SOUND [M]","sound")))]
         self.preset_buttons.append(Button(pygame.Rect(p.x+pad+4*(preset_w+gap),p.y+138,preset_w,34),"RANDOM","random"))
         control_w = (p.width-2*pad-3*gap)//4
         self.controls = [
@@ -1133,6 +1179,8 @@ class StargateApp:
             self.log_scroll = max(0, len(self.dial_log) - 6)
         elif key == pygame.K_i:
             self._toggle_iris()
+        elif key == pygame.K_p:
+            self._toggle_audio_profile()
         elif key == pygame.K_m:
             self._toggle_audio()
         elif key == pygame.K_a:
@@ -1169,6 +1217,8 @@ class StargateApp:
             self.log_scroll = max(0,len(self.dial_log)-6)
         elif btn.action == "camera" and self.gate_room:
             self.gate_room.camera=(self.gate_room.camera+1)%3
+        elif btn.action == "audio_profile":
+            self._toggle_audio_profile()
         elif btn.action == "sound":
             self._toggle_audio()
 
@@ -1272,10 +1322,37 @@ class StargateApp:
         self.logger.info("Dialing started", length=len(self.current_address), address=self.current_address)
         self._begin_next_dial_step()
 
+    def _apply_audio_settings(self) -> None:
+        vol = max(0.,min(1.,float(self.settings.get("volume_master",1.))))
+        amb = max(0.,min(1.,float(self.settings.get("volume_ambient",1.))))
+        self.audio_levels = {}
+        for key,sound in self.audio.sounds.items():
+            level = self.audio.base_volumes.get(key,.70)*vol*(amb if key.startswith("ambient") else 1.)
+            self.audio_levels[key] = level
+            sound.set_volume(0.0 if self.audio_muted else level)
+
     def _toggle_audio(self) -> None:
         self.audio_muted = not self.audio_muted
-        for name, sound in self.audio.sounds.items():
-            sound.set_volume(0.0 if self.audio_muted else self.audio_levels.get(name,0.70))
+        self._apply_audio_settings()
+
+    def _toggle_audio_profile(self) -> None:
+        if self.state != "IDLE":
+            self.status = "Close the gate before changing the sound pack."
+            self.audio.play("error")
+            return
+        if not self.audio.classic_available:
+            self.status = "Classic FX unavailable locally; original cinematic pack is active."
+            self.audio.play("error")
+            return
+        wanted = "cinematic" if self.audio.profile == "classic" else "classic"
+        self.audio.select_profile(wanted)
+        self._apply_audio_settings()
+        self.audio.start_ambient("ambient_idle")
+        self.settings["audio_profile"] = self.audio.profile
+        save_settings(_runtime_dir(),self.settings)
+        self.status = f"Sound pack: {self.audio.profile.upper()}."
+        self.logger.info("Audio profile selected", profile=self.audio.profile)
+        self.audio.play("press")
 
     def _toggle_iris(self) -> None:
         if self.iris_closed:

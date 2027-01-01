@@ -1,5 +1,6 @@
 param(
     [switch]$OneDir,
+    [switch]$IncludeLocalClassicAudio,
     [string]$PythonExe,
     [string]$Name = 'StargateDialer',
     [string]$DistPath = 'dist'
@@ -20,6 +21,13 @@ $assetItems = @(
     @('assets\dhd_original.png','assets'),
     @('assets\ATTRIBUTION.md','assets')
 )
+# Only an explicitly requested personal build includes the already-present legacy FX.
+if ($IncludeLocalClassicAudio) {
+    $classic = @('symbol_beep.mp3','symbol_engaging.mp3','ring.mp3','chev_lock.mp3','ring_fail.mp3','shutdown.mp3','kawoosh.mp3','sequence_complete.mp3','iris_open.mp3','iris_close.mp3')
+    foreach ($file in $classic) {
+        $assetItems += ,@("assets\sounds\$file",'assets/sounds')
+    }
+}
 $assetArgs = @()
 foreach ($item in $assetItems) {
     $asset = Join-Path $root $item[0]

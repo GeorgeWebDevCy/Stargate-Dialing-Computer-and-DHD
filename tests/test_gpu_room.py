@@ -16,7 +16,10 @@ class GpuRoomTest(unittest.TestCase):
             os.environ.pop("STARGATE_DISABLE_3D",None)
             app=sg.StargateApp()
             self.assertTrue(app.use_3d)
-            self.assertEqual(len([s for s in app.audio.loaded_from.values() if s.startswith("cinematic/")]),13)
+            self.assertEqual(app.audio.profile,"classic")
+            self.assertTrue(app.audio.classic_available)
+            app._handle_key(pygame.K_p); self.assertEqual(len([s for s in app.audio.loaded_from.values() if s.startswith("cinematic/")]),13)
+            app._handle_key(pygame.K_p); self.assertEqual(app.audio.profile,"classic")
             for size in [(900,640),(1500,920),(1920,1080)]:
                 app.screen=pygame.display.set_mode(size,pygame.RESIZABLE);app._rebuild_layout()
                 self.assertTrue(all(app.panel_rect.contains(btn.rect) for btn in app.aux_controls))
