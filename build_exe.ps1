@@ -1,36 +1,35 @@
 param(
-    [switch]$OneDir
+    [switch]$OneDir,
+    [string]$PythonExe,
+    [string]$Name = 'StargateDialer',
+    [string]$DistPath = 'dist'
 )
-
 $ErrorActionPreference = 'Stop'
-$iconPath = Join-Path $PSScriptRoot 'assets\stargate_icon.ico'
-$assetsPath = Join-Path $PSScriptRoot 'assets'
-$addDataArg = "$assetsPath;assets"
-
-if (-not (Test-Path $iconPath)) {
-    throw "Icon not found: $iconPath"
+$root = $PSScriptRoot
+if (!$PythonExe) {
+    $projectPython = Join-Path $root '.venv-design\Scripts\python.exe'
+    $PythonExe = if (Test-Path -LiteralPath $projectPython) { $projectPython } else { 'python' }
 }
-if (-not (Test-Path $assetsPath)) {
-    throw "Assets folder not found: $assetsPath"
+if ($Name -notmatch '^[A-Za-z0-9_-]+$') { throw 'Invalid build name' }
+$dist = if ([IO.Path]::IsPathRooted($DistPath)) { $DistPath } else { Join-Path $root $DistPath }
+$work = Join-Path $root ("build\" + $Name)
+$icon = Join-Path $root 'assets\stargate_icon.ico'
+$assetItems = @(
+    @('assets\fonts','assets/fonts'),
+    @('assets\sounds_cinematic','assets/sounds_cinematic'),
+    @('assets\dhd_original.png','assets'),
+    @('assets\ATTRIBUTION.md','assets')
+)
+$assetArgs = @()
+foreach ($item in $assetItems) {
+    $asset = Join-Path $root $item[0]
+    if (!(Test-Path -LiteralPath $asset)) { throw "Required asset missing: $asset" }
+    $assetArgs += @('--add-data',("$asset;" + $item[1]))
 }
-
-Write-Host 'Installing build dependencies...'
-python -m pip install -r requirements-build.txt
-
-$modeArgs = @('--onefile')
-if ($OneDir) {
-    $modeArgs = @('--onedir')
-}
-
-Write-Host 'Building StargateDialer.exe...'
-python -m PyInstaller `
-    --noconfirm `
-    --clean `
-    --windowed `
-    --name StargateDialer `
-    --icon $iconPath `
-    --add-data $addDataArg `
-    @modeArgs `
-    stargate_app.py
-
-Write-Host "Build complete. Output: dist\\StargateDialer.exe"
+Write-Host 'Installing verified runtime and build dependencies in selected Python...'
+& $PythonExe -m pip install -r (Join-Path $root 'requirements.txt') -r (Join-Path $root 'requirements-build.txt')
+if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+$mode = if ($OneDir) { '--onedir' } else { '--onefile' }
+& $PythonExe -m PyInstaller --noconfirm --clean --windowed $mode --name $Name --icon $icon --collect-submodules glcontext --hidden-import glcontext.wgl --distpath $dist --workpath $work --specpath $work @assetArgs (Join-Path $root 'stargate_app.py')
+if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+Write-Host "Build complete: $dist"

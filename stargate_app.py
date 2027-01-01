@@ -7,17 +7,21 @@ Run:
 from __future__ import annotations
 
 import json
+import os
 import math
 import random
 import sys
 import traceback
 from array import array
+from functools import lru_cache
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import pygame
+import console_design as design
+from stargate_catalog import CANONICAL_GLYPH_CHARS, CATALOG_CLOSE, CATALOG_INFO, DIALABLE_ADDRESSES, CatalogOverlay
 
 
 WINDOW_SIZE = (1500, 920)
@@ -39,40 +43,11 @@ CHEVRON_ACTUATE_MS = 380
 NEXT_SYMBOL_DELAY_MS = 2000
 
 
-KNOWN_ADDRESSES: Dict[str, List[int]] = {
-    "Abydos": [26, 6, 14, 31, 11, 29, 1],
-    "Chulak": [8, 1, 22, 14, 36, 19, 4],
-    "Dakara": [17, 28, 4, 35, 9, 21, 2],
-    "Earth": [1, 11, 2, 19, 21, 24, 35],
-}
+# Curated episode-attributed addresses use the actual glyph order and Earth origin.
+KNOWN_ADDRESSES: Dict[str, List[int]] = DIALABLE_ADDRESSES
+DESTINATION_INFO: Dict[str, Dict[str, str]] = CATALOG_INFO
+QUICK_PRESETS = ("Abydos", "Chulak", "Edora", "Juna")
 
-# Flavour text shown in the destination info panel for known addresses.
-DESTINATION_INFO: Dict[str, Dict[str, str]] = {
-    "Abydos": {
-        "galaxy": "Milky Way",
-        "status": "Allied",
-        "threat": "LOW",
-        "notes": "Desert world. Home of the Abydonians. First planet dialled by SG-1.",
-    },
-    "Chulak": {
-        "galaxy": "Milky Way",
-        "status": "Allied (Jaffa)",
-        "threat": "MODERATE",
-        "notes": "Jaffa homeworld. Base of Teal'c's former master Apophis.",
-    },
-    "Dakara": {
-        "galaxy": "Milky Way",
-        "status": "Free Jaffa Nation",
-        "threat": "LOW",
-        "notes": "Sacred Jaffa site. Location of the Ancient weapon.",
-    },
-    "Earth": {
-        "galaxy": "Milky Way",
-        "status": "SGC / HOME",
-        "threat": "NONE",
-        "notes": "Origin world. Stargate Command, Cheyenne Mountain.",
-    },
-}
 
 # The last symbol in an address is always the Point of Origin — the dialing
 # planet's own glyph.  Symbol index 0 is Earth's PoO.
@@ -89,7 +64,7 @@ DIAL_FAIL_FLASH_MS = 1800
 CHEVRON_LOCK_ORDER = [2, 3, 4, 5, 6, 8, 0, 1, 7]
 
 ASCII_GLYPH_CHARS = list("ABCDEFGHIJKLMNOPQRSTUVWXYZ") + list("abcdefghijklm")
-FONT_GLYPH_CHARS = [chr(0xF101 + i) for i in range(SYMBOL_COUNT)]
+FONT_GLYPH_CHARS = list(CANONICAL_GLYPH_CHARS)
 GLYPH_CHARS = ASCII_GLYPH_CHARS
 
 
@@ -257,43 +232,28 @@ class GateAudio:
         self.loaded_from: Dict[str, str] = {}
 
         try:
-            pygame.mixer.pre_init(44100, -16, 1, 512)
+            pygame.mixer.pre_init(44100, -16, 2, 512)
             pygame.mixer.init()
         except pygame.error:
             return
 
         self.enabled = True
+        pygame.mixer.set_num_channels(16)
+        pygame.mixer.set_reserved(3)
         self.loop_channel = pygame.mixer.Channel(1)
         self.ambient_channel = pygame.mixer.Channel(2)
-        sound_dir = assets / "sounds"
-        sound_map = {
-            "press": [
-                "symbol_beep.mp3",
-                "dhd_press.wav",
-                "press.wav",
-                "button.wav",
-                "press.mp3",
-                "press_3.mp3",
-            ],
-            "engage": ["symbol_engaging.mp3", "press_3.mp3", "press.mp3"],
-            "ring": ["ring.mp3", "chevron_incoming_1.mp3"],
-            "lock": ["chev_lock.mp3", "chevron_lock.wav", "lock.wav", "lock.mp3", "chevron.mp3"],
-            "error": ["error.wav", "reject.wav", "ring_fail.mp3", "c7_failed.mp3"],
-            "close": ["shutdown.mp3", "ring_stop.mp3", "gate_close.wav", "close.wav", "closeGate.mp3", "close.mp3"],
-            "kawoosh": ["kawoosh.mp3", "kawoosh.wav", "open.wav", "event_horizon.mp3", "openGate.mp3"],
-            "connected": ["sequence_complete.mp3", "event_horizon.mp3"],
-        }
-
-        for key, filenames in sound_map.items():
-            for filename in filenames:
-                path = sound_dir / filename
-                if path.exists():
-                    try:
-                        self.sounds[key] = pygame.mixer.Sound(str(path))
-                        self.loaded_from[key] = str(path.name)
-                        break
-                    except pygame.error:
-                        continue
+        sound_dir = assets / "sounds_cinematic"
+        keys = ("press", "engage", "ring", "lock", "error", "close", "kawoosh",
+                "connected", "ambient_idle", "ambient_active", "ambient_wormhole",
+                "iris_open", "iris_close")
+        for key in keys:
+            path = sound_dir / (key + ".wav")
+            if path.exists():
+                try:
+                    self.sounds[key] = pygame.mixer.Sound(str(path))
+                    self.loaded_from[key] = "cinematic/" + path.name
+                except pygame.error:
+                    pass
 
         # Synth fallback so app still works without external assets.
         if "press" not in self.sounds:
@@ -322,15 +282,29 @@ class GateAudio:
             self.loaded_from["connected"] = "synth_tone"
         # Ambient hum: two detuned sine waves that beat against each other,
         # giving a low mechanical rumble. Always synthesised.
-        self.sounds["ambient_idle"] = self._hum(55, 58, 3.0, 0.08)
-        self.loaded_from["ambient_idle"] = "synth_hum"
-        self.sounds["ambient_active"] = self._hum(80, 84, 3.0, 0.14)
-        self.loaded_from["ambient_active"] = "synth_hum"
+        if "ambient_idle" not in self.sounds:
+            self.sounds["ambient_idle"] = self._hum(55, 58, 3.0, 0.08)
+            self.loaded_from["ambient_idle"] = "synth_hum"
+        if "ambient_active" not in self.sounds:
+            self.sounds["ambient_active"] = self._hum(80, 84, 3.0, 0.14)
+            self.loaded_from["ambient_active"] = "synth_hum"
+        if "ambient_wormhole" not in self.sounds:
+            self.sounds["ambient_wormhole"] = self._hum(68, 71, 3.0, 0.12)
+            self.loaded_from["ambient_wormhole"] = "synth_hum"
+        for key,frequency in (("iris_open",480),("iris_close",320)):
+            if key not in self.sounds:
+                self.sounds[key] = self._sweep(frequency,frequency/2,.36,.15)
+                self.loaded_from[key] = "synth_sweep"
 
         volumes = {
             "press": 0.58,
             "engage": 0.74,
-            "ring": 0.16,
+            "ring": 0.34,
+            "ambient_idle": 0.70,
+            "ambient_active": 0.70,
+            "ambient_wormhole": 0.63,
+            "iris_open": 0.60,
+            "iris_close": 0.60,
             "lock": 0.76,
             "error": 0.70,
             "close": 0.70,
@@ -347,7 +321,7 @@ class GateAudio:
         for i in range(frame_count):
             t = i / sample_rate
             sample = math.sin(2 * math.pi * freq * t)
-            pcm.append(int(sample * 32767 * volume))
+            pcm.extend([int(sample * 32767 * volume)] * pygame.mixer.get_init()[2])
         return pygame.mixer.Sound(buffer=pcm)
 
     def _hum(self, freq1: float, freq2: float, seconds: float, volume: float) -> pygame.mixer.Sound:
@@ -360,7 +334,7 @@ class GateAudio:
             s = math.sin(2 * math.pi * freq1 * t) + math.sin(2 * math.pi * freq2 * t)
             # Fade in/out over first/last 0.1 s to avoid clicks when looping.
             env = min(1.0, t / 0.1) * min(1.0, (seconds - t) / 0.1)
-            pcm.append(int(s * 0.5 * 32767 * volume * env))
+            pcm.extend([int(s * 0.5 * 32767 * volume * env)] * pygame.mixer.get_init()[2])
         return pygame.mixer.Sound(buffer=pcm)
 
     def _sweep(
@@ -375,7 +349,7 @@ class GateAudio:
             t = i / sample_rate
             sample = math.sin(2 * math.pi * freq * t)
             envelope = min(1.0, blend * 4.0) * max(0.0, 1.0 - blend * 0.7)
-            pcm.append(int(sample * 32767 * volume * envelope))
+            pcm.extend([int(sample * 32767 * volume * envelope)] * pygame.mixer.get_init()[2])
         return pygame.mixer.Sound(buffer=pcm)
 
     def play(self, name: str) -> None:
@@ -454,7 +428,7 @@ class DHDWheel:
 
     def set_geometry(self, center: Tuple[int, int], outer_radius: int) -> None:
         self.center = center
-        self.outer_radius = max(170, outer_radius)
+        self.outer_radius = max(65, outer_radius)
         self.outer_ring_inner = int(self.outer_radius * 0.69)
         self.inner_ring_outer = int(self.outer_radius * 0.64)
         self.inner_ring_inner = int(self.outer_radius * 0.43)
@@ -682,12 +656,13 @@ class StargateApp:
     def __init__(self) -> None:
         self.logger = AppLogger(_runtime_dir())
         self.settings = load_settings(_runtime_dir())
+        pygame.mixer.pre_init(44100, -16, 2, 512)
         pygame.init()
         self.assets = _asset_dir()
 
         w = int(self.settings["window_width"])
         h = int(self.settings["window_height"])
-        self.screen = pygame.display.set_mode((w, h), pygame.RESIZABLE)
+        self.screen = pygame.display.set_mode((max(900,w), max(640,h)), pygame.RESIZABLE)
         # Maximise on startup via the Win32 API (no-op on other platforms).
         try:
             import ctypes
@@ -719,6 +694,12 @@ class StargateApp:
         self.audio = GateAudio(self.assets)
         self.dhd = DHDWheel(center=(1110, 520), assets=self.assets, font=self.font_sm)
 
+        self.known_addresses = KNOWN_ADDRESSES
+        self.destination_info = DESTINATION_INFO
+        self.chevron_lock_order = CHEVRON_LOCK_ORDER
+        self.show_catalog = False
+        self.catalog_overlay = CatalogOverlay(self.glyph_font_md, self.glyph_chars)
+        self.catalog_button = pygame.Rect(0,0,0,0)
         self.controls: List[Button] = []
         self.preset_buttons: List[Button] = []
         self.panel_rect = pygame.Rect(0, 0, 0, 0)
@@ -728,6 +709,7 @@ class StargateApp:
         self.gate_ring_radius = 253
         self.gate_inner_radius = 195
         self._rebuild_layout()
+        design.water_frames()  # Prewarm animation before the first connection.
 
         self.running = True
         self.status = "Idle. Enter 7-9 symbols and press the DHD center."
@@ -804,7 +786,20 @@ class StargateApp:
                 snd.set_volume(min(1.0, base * vol * amb))
             else:
                 snd.set_volume(min(1.0, base * vol))
+        self.audio_levels = {name: snd.get_volume() for name,snd in self.audio.sounds.items()}
+        self.audio_muted = False
         self.audio.start_ambient("ambient_idle")
+        self.gate_room = None
+        self.use_3d = False
+        if os.environ.get("STARGATE_DISABLE_3D") != "1":
+            try:
+                from gate_room_3d import GateRoom3D
+                self.gate_room = GateRoom3D(self)
+                self.use_3d = True
+                self.logger.info("GPU gate renderer ready", renderer=self.gate_room.renderer)
+            except Exception as exc:
+                self.logger.warning("GPU renderer unavailable; retaining 2.5D console", error=str(exc))
+        self.logger.info("Audio bank loaded", cinematic=sum(v.startswith("cinematic/") for v in self.audio.loaded_from.values()))
 
     def _find_glyph_font_path(self) -> Optional[Path]:
         candidates = [
@@ -816,6 +811,7 @@ class StargateApp:
                 return path
         return None
 
+    @lru_cache(maxsize=2048)
     def _render_text_safe(
         self,
         font: pygame.font.Font,
@@ -989,91 +985,41 @@ class StargateApp:
 
     def _rebuild_layout(self) -> None:
         width, height = self.screen.get_size()
-        margin = max(14, int(min(width, height) * 0.016))
-
-        right_width = int(width * PANEL_WIDTH_RATIO)
-        if width < 1280:
-            right_width = int(width * 0.34)
-        right_width = max(PANEL_WIDTH_MIN, min(PANEL_WIDTH_MAX, right_width))
-        right_width = min(right_width, width - margin * 3 - 380)
-
-        self.panel_rect = pygame.Rect(
-            width - right_width - margin,
-            margin,
-            right_width,
-            height - margin * 2,
-        )
-
-        self.left_view_rect = pygame.Rect(
-            margin,
-            margin,
-            self.panel_rect.left - margin * 2,
-            height - margin * 2,
-        )
-
-        gate_outer = int(min(self.left_view_rect.width * 0.50, self.left_view_rect.height * 0.47))
-        gate_outer = max(170, gate_outer)
-        self.gate_center = (
-            self.left_view_rect.centerx,
-            int(self.left_view_rect.centery - self.left_view_rect.height * 0.04),
-        )
-        self.gate_outer_radius = gate_outer
-        self.gate_ring_radius = int(gate_outer * 0.83)
-        self.gate_inner_radius = int(gate_outer * 0.64)
-
-        dhd_radius = int(min(self.panel_rect.width * 0.36, self.panel_rect.height * 0.25))
-        dhd_center = (
-            self.panel_rect.centerx,
-            int(self.panel_rect.top + self.panel_rect.height * 0.60),
-        )
-        self.dhd.set_geometry(dhd_center, dhd_radius)
+        margin = 14
+        panel_width = max(340, min(600, int(width * .36)))
+        self.panel_rect = pygame.Rect(width-panel_width-margin, margin, panel_width, height-2*margin)
+        self.left_view_rect = pygame.Rect(margin, margin, self.panel_rect.left-2*margin, height-2*margin)
+        scene = self.left_view_rect
+        usable_height = scene.height - 70 - 104
+        outer = max(90, int(min((scene.width-50)/2, (usable_height-36)/1.88)))
+        self.gate_center = (scene.centerx, scene.y+70+usable_height//2)
+        self.gate_outer_radius = outer
+        self.gate_ring_radius = int(outer*.83)
+        self.gate_inner_radius = int(outer*.64)
+        p = self.panel_rect
+        top = p.y+187
+        bottom = p.bottom-112
+        radius = max(65, int(min((p.width-48)/2, (bottom-top-38)/2)))
+        self.dhd.set_geometry((p.centerx,(top+bottom)//2), radius)
         self._build_buttons()
 
     def _build_buttons(self) -> None:
-        gap = 10
-        # 4 known presets + 1 RANDOM button = 5 columns.
-        preset_w = int((self.panel_rect.width - gap * 6) / 5)
-        preset_h = 42
-        dhd_top = self.dhd.center[1] - self.dhd.outer_radius
-        max_top = dhd_top - preset_h - 12
-        preferred_top = int(self.panel_rect.top + self.panel_rect.height * 0.26)
-        min_top = self.panel_rect.top + 140
-        if max_top < min_top:
-            top_y = max(self.panel_rect.top + 96, max_top)
-        else:
-            top_y = max(min_top, min(preferred_top, max_top))
-        self.preset_buttons = []
-        x = self.panel_rect.left + gap
-        for name in KNOWN_ADDRESSES:
-            rect = pygame.Rect(x, top_y, preset_w, preset_h)
-            self.preset_buttons.append(Button(rect=rect, label=name, action="preset", payload=name))
-            x += preset_w + gap
-        # RANDOM button at the end.
-        rect = pygame.Rect(x, top_y, preset_w, preset_h)
-        self.preset_buttons.append(Button(rect=rect, label="RANDOM", action="random"))
-
-        control_h = 46
-        control_gap = 10
-        small_w = int((self.panel_rect.width - control_gap * 5 - 170) / 3)
-        bottom_y = self.panel_rect.bottom - control_h - 14
-        x = self.panel_rect.left + control_gap
+        p = self.panel_rect
+        pad, gap = 15, 6
+        preset_w = (p.width-2*pad-4*gap)//5
+        self.preset_buttons = [
+            Button(pygame.Rect(p.x+pad+i*(preset_w+gap),p.y+138,preset_w,34), name.upper(), "preset", name)
+            for i,name in enumerate(QUICK_PRESETS)
+        ]
+        self.catalog_button = pygame.Rect(p.right-pad-85,p.y+9,85,32)
+        aux_w=(p.width-2*pad-3*gap)//4
+        self.aux_controls=[Button(pygame.Rect(p.x+pad+i*(aux_w+gap),p.bottom-105,aux_w,24),name,action)
+                           for i,(name,action) in enumerate((("IRIS [I]","iris"),("LOG [TAB]","log"),("CAM [F5]","camera"),("SOUND [M]","sound")))]
+        self.preset_buttons.append(Button(pygame.Rect(p.x+pad+4*(preset_w+gap),p.y+138,preset_w,34),"RANDOM","random"))
+        control_w = (p.width-2*pad-3*gap)//4
         self.controls = [
-            Button(rect=pygame.Rect(x, bottom_y, small_w, control_h), label="BACK", action="back"),
-            Button(
-                rect=pygame.Rect(x + small_w + control_gap, bottom_y, small_w, control_h),
-                label="CLEAR",
-                action="clear",
-            ),
-            Button(
-                rect=pygame.Rect(x + (small_w + control_gap) * 2, bottom_y, small_w, control_h),
-                label="DIAL",
-                action="dial",
-            ),
-            Button(
-                rect=pygame.Rect(self.panel_rect.right - 170 - control_gap, bottom_y, 170, control_h),
-                label="CLOSE GATE",
-                action="close",
-            ),
+            Button(pygame.Rect(p.x+pad+i*(control_w+gap),p.bottom-50,control_w,36),label,action)
+            for i,(label,action) in enumerate((("BACK","back"),("CLEAR","clear"),("DIAL","dial"),("CLOSE","close")))
         ]
 
     def run(self) -> None:
@@ -1097,10 +1043,9 @@ class StargateApp:
             if event.type == pygame.QUIT:
                 self.running = False
             elif event.type == pygame.VIDEORESIZE:
-                self.screen = pygame.display.set_mode(event.size, pygame.RESIZABLE)
+                self.screen = pygame.display.set_mode((max(900,event.w), max(640,event.h)), pygame.RESIZABLE)
                 self._rebuild_layout()
-                self.settings["window_width"] = event.w
-                self.settings["window_height"] = event.h
+                self.settings["window_width"], self.settings["window_height"] = self.screen.get_size()
                 save_settings(_runtime_dir(), self.settings)
                 self.logger.info("Window resized", width=event.w, height=event.h)
             elif event.type == pygame.MOUSEMOTION:
@@ -1128,9 +1073,26 @@ class StargateApp:
         kind, idx = self.dhd.hit_test(pos)
         self.hovered_symbol = idx if kind == "symbol" else None
 
+    def _catalog_result(self, result) -> None:
+        if result == CATALOG_CLOSE:
+            self.show_catalog = False
+        elif result in KNOWN_ADDRESSES:
+            if self.state == "IDLE":
+                self._load_preset(result)
+                self.show_catalog = False
+            else:
+                self.status = "Close the active gate before loading a new destination."
+                self.audio.play("error")
+
     def _handle_click(self, pos: Tuple[int, int]) -> None:
         self._wake_from_screensaver()
-        for btn in self.preset_buttons + self.controls:
+        if self.show_catalog:
+            self._catalog_result(self.catalog_overlay.handle_click(pos))
+            return
+        if self.catalog_button.collidepoint(pos):
+            self.show_catalog = True
+            return
+        for btn in self.preset_buttons + self.controls + self.aux_controls:
             if btn.rect.collidepoint(pos):
                 self._activate(btn)
                 return
@@ -1143,6 +1105,18 @@ class StargateApp:
 
     def _handle_key(self, key: int) -> None:
         self._wake_from_screensaver()
+        if self.show_catalog:
+            self._catalog_result(self.catalog_overlay.handle_key(key))
+            return
+        if self.idc_mode:
+            if pygame.K_0 <= key <= pygame.K_9:
+                self.idc_entered += chr(key)
+                if len(self.idc_entered) >= 3:
+                    self._submit_idc()
+            elif key == pygame.K_ESCAPE:
+                self.idc_mode = False
+                self.idc_entered = ""
+            return
         if pygame.K_1 <= key <= pygame.K_9:
             idx = key - pygame.K_1
             self._add_symbol(idx)
@@ -1159,16 +1133,18 @@ class StargateApp:
             self.log_scroll = max(0, len(self.dial_log) - 6)
         elif key == pygame.K_i:
             self._toggle_iris()
-        elif self.idc_mode:
-            if pygame.K_0 <= key <= pygame.K_9:
-                self.idc_entered += chr(key)
-                if len(self.idc_entered) >= 3:
-                    self._submit_idc()
-            elif key == pygame.K_ESCAPE:
-                self.idc_mode = False
-                self.idc_entered = ""
+        elif key == pygame.K_m:
+            self._toggle_audio()
+        elif key == pygame.K_a:
+            self.show_catalog = True
+        elif key == pygame.K_F5:
+            if self.gate_room:
+                self.gate_room.camera = (self.gate_room.camera+1)%3
+        elif key == pygame.K_F6:
+            if self.gate_room:
+                self.use_3d = not self.use_3d
         elif pygame.K_F1 <= key <= pygame.K_F4:
-            names = list(KNOWN_ADDRESSES.keys())
+            names = QUICK_PRESETS
             idx = key - pygame.K_F1
             if idx < len(names):
                 self._load_preset(names[idx])
@@ -1186,6 +1162,15 @@ class StargateApp:
             self._load_preset(btn.payload)
         elif btn.action == "random":
             self._load_random_address()
+        elif btn.action == "iris":
+            self._toggle_iris()
+        elif btn.action == "log":
+            self.show_log = not self.show_log
+            self.log_scroll = max(0,len(self.dial_log)-6)
+        elif btn.action == "camera" and self.gate_room:
+            self.gate_room.camera=(self.gate_room.camera+1)%3
+        elif btn.action == "sound":
+            self._toggle_audio()
 
     def _add_symbol(self, idx: int) -> None:
         if self.state != "IDLE":
@@ -1287,6 +1272,11 @@ class StargateApp:
         self.logger.info("Dialing started", length=len(self.current_address), address=self.current_address)
         self._begin_next_dial_step()
 
+    def _toggle_audio(self) -> None:
+        self.audio_muted = not self.audio_muted
+        for name, sound in self.audio.sounds.items():
+            sound.set_volume(0.0 if self.audio_muted else self.audio_levels.get(name,0.70))
+
     def _toggle_iris(self) -> None:
         if self.iris_closed:
             # Already closed — enter IDC mode to open.
@@ -1298,11 +1288,13 @@ class StargateApp:
                 self.iris_closed = False
                 self.iris_target = 0.0
                 self.status = "Iris open."
+                self.audio.play("iris_open")
         else:
             self.iris_closed = True
             self.iris_target = 1.0
             self.idc_mode = False
             self.status = "Iris closed."
+            self.audio.play("iris_close")
         self.logger.info("Iris toggled", closed=self.iris_closed)
 
     def _submit_idc(self) -> None:
@@ -1313,6 +1305,7 @@ class StargateApp:
             self.iris_closed = False
             self.iris_target = 0.0
             self.status = "IDC accepted — iris open."
+            self.audio.play("iris_open")
             self.logger.info("IDC accepted")
         else:
             self.status = f"IDC REJECTED ({code}) — iris remains closed."
@@ -1369,7 +1362,7 @@ class StargateApp:
         # Screensaver: auto-dial random address after idle timeout.
         idle_secs = float(self.settings.get("screensaver_idle_seconds", 60))
         idle_elapsed = (now - self.last_interaction_at) / 1000.0
-        if not self.screensaver_active and idle_elapsed >= idle_secs and self.state == "IDLE":
+        if not self.screensaver_active and not self.show_catalog and not self.idc_mode and not self.show_log and idle_elapsed >= idle_secs and self.state == "IDLE":
             self.screensaver_active = True
             self.logger.info("Screensaver activated")
         if self.screensaver_active:
@@ -1437,6 +1430,7 @@ class StargateApp:
                 self.status = "Wormhole established. Gate is active."
                 self._update_window_title()
                 self.audio.play("connected")
+                self.audio.start_ambient("ambient_wormhole")
                 self.logger.info("Wormhole connected")
                 dest = next(
                     (n for n, a in KNOWN_ADDRESSES.items() if a == self.current_address),
@@ -1469,9 +1463,21 @@ class StargateApp:
     def _draw(self) -> None:
         now = pygame.time.get_ticks() / 1000.0
         self._draw_background(now)
-        self._draw_stargate(now)
+        if self.use_3d and self.gate_room:
+            try:
+                rect=self.left_view_rect
+                frame=self.gate_room.render(self,now,rect.width,rect.height-174)
+                self.screen.blit(frame,(rect.x,rect.y+70))
+                design.draw_gate_hud(self,now)
+            except Exception as exc:
+                self.use_3d = False
+                self.logger.warning("GPU frame failed; switched to 2.5D",error=str(exc))
+                self._draw_stargate(now)
+        else:
+            self._draw_stargate(now)
         self._draw_console(now)
-        self._draw_kawoosh_perspective(now)
+        if not self.use_3d:
+            self._draw_kawoosh_perspective(now)
         self._draw_warning_flash(now)
         self._draw_fail_flash(now)
         if self.show_log:
@@ -1480,6 +1486,8 @@ class StargateApp:
             self._draw_idc_prompt()
         if self.screensaver_active:
             self._draw_screensaver_badge(now)
+        if self.show_catalog:
+            self.catalog_overlay.draw(self.screen)
 
     def _draw_warning_flash(self, now: float) -> None:
         """Red pulsing border + countdown banner when < 5 minutes remain."""
@@ -1615,6 +1623,8 @@ class StargateApp:
 
     def _draw_dhd_ripples(self, now: float) -> None:
         """Expanding translucent rings radiating from DHD button press positions."""
+        if not self.dhd_ripples:
+            return
         RIPPLE_DURATION_MS = 700
         now_ms = pygame.time.get_ticks()
         ripple_surf = pygame.Surface(self.screen.get_size(), pygame.SRCALPHA)
@@ -1656,61 +1666,7 @@ class StargateApp:
             self.screen.blit(label, (lx, ly))
 
     def _draw_background(self, now: float) -> None:
-        width, height = self.screen.get_size()
-        h = height
-        for y in range(h):
-            blend = y / h
-            r = int(6 + 18 * blend)
-            g = int(10 + 19 * blend)
-            b = int(26 + 26 * blend)
-            pygame.draw.line(self.screen, (r, g, b), (0, y), (width, y))
-
-        # Nebulas drift slowly on their own parallax layer.
-        idle_w = 1.0 if self.state == "IDLE" else 0.15
-        neb_pan_x = math.sin(now * 0.04) * width * 0.012 * idle_w
-        neb_pan_y = math.cos(now * 0.03) * height * 0.008 * idle_w
-        nebula = pygame.Surface((width, height), pygame.SRCALPHA)
-        for base_cx, base_cy, radius, phase in (
-            (int(width * 0.16), int(height * 0.18), int(height * 0.30), 0.7),
-            (int(width * 0.40), int(height * 0.74), int(height * 0.38), 1.2),
-            (int(width * 0.84), int(height * 0.18), int(height * 0.29), 0.4),
-        ):
-            ncx = int(base_cx + neb_pan_x)
-            ncy = int(base_cy + neb_pan_y)
-            glow = 30 + int(18 * (1 + math.sin(now + phase)))
-            pygame.draw.circle(nebula, (26, 62, 112, glow), (ncx, ncy), radius)
-        self.screen.blit(nebula, (0, 0))
-
-        # Perspective floor plane for depth.
-        floor = pygame.Surface((width, height), pygame.SRCALPHA)
-        horizon_y = int(height * 0.62)
-        floor_poly = [(0, height), (width, height), (int(width * 0.58), horizon_y), (int(width * 0.08), horizon_y)]
-        pygame.draw.polygon(floor, (8, 14, 24, 122), floor_poly)
-        for i in range(11):
-            t = (i + 1) / 12.0
-            y = int(horizon_y + (height - horizon_y) * (t * t))
-            alpha = int(22 + 48 * (1.0 - t))
-            pygame.draw.line(floor, (44, 74, 106, alpha), (0, y), (width, y), 1)
-        vanishing_x = int(width * 0.33)
-        for i in range(-6, 7):
-            px = int(vanishing_x + i * width * 0.09)
-            pygame.draw.line(floor, (36, 62, 92, 34), (px, height), (vanishing_x, horizon_y), 1)
-        self.screen.blit(floor, (0, 0))
-
-        # Camera pan: slow sinusoidal drift that pauses during active dialing.
-        idle_weight = 1.0 if self.state == "IDLE" else 0.15
-        pan_x = math.sin(now * 0.07) * width * 0.018 * idle_weight
-        pan_y = math.cos(now * 0.05) * height * 0.010 * idle_weight
-
-        for x, y, size, phase in self.stars:
-            twinkle = 130 + int(120 * (0.5 + 0.5 * math.sin(now * 1.4 + phase)))
-            color = (twinkle, twinkle, 255)
-            # Horizontal drift + parallax pan (deeper stars move less).
-            parallax = size / 3.0  # small stars are "farther away"
-            px = int((x + now * (2 + size * 0.9) + phase * 8 + pan_x * parallax) % width)
-            raw_py = y + pan_y * parallax
-            py = int(raw_py) if raw_py < height * 0.66 else int(height * 0.66 + (y % max(1, int(height * 0.34))))
-            pygame.draw.circle(self.screen, color, (px, py), size)
+        design.draw_scene(self, now)
 
     def _draw_stargate(self, now: float) -> None:
         center = self.gate_center
@@ -1718,47 +1674,20 @@ class StargateApp:
         ring_radius = self.gate_ring_radius
         inner_radius = self.gate_inner_radius
 
-        frame_rect = pygame.Rect(
-            self.left_view_rect.left + 6,
-            self.left_view_rect.top + 6,
-            self.left_view_rect.width - 12,
-            self.left_view_rect.height - 12,
-        )
-        pygame.draw.rect(self.screen, (16, 21, 29), frame_rect, border_radius=16)
-        pygame.draw.rect(self.screen, (44, 56, 72), frame_rect, width=2, border_radius=16)
-
-        # Ground shadow under the gate to anchor it in space.
-        shadow = pygame.Surface(self.screen.get_size(), pygame.SRCALPHA)
-        shadow_rect = pygame.Rect(0, 0, int(outer_radius * 2.2), int(outer_radius * 0.55))
-        shadow_rect.center = (center[0], int(center[1] + outer_radius * 1.02))
-        pygame.draw.ellipse(shadow, (0, 0, 0, 125), shadow_rect)
-        pygame.draw.ellipse(shadow, (14, 26, 40, 68), shadow_rect.inflate(-24, -10))
-        self.screen.blit(shadow, (0, 0))
-
-        # Render gate to local layer, then apply perspective compression for pseudo-3D.
+        # Gate set into a physically shaded, layered metal housing.
         pad = outer_radius + 70
         layer_size = pad * 2
-        gate_layer = pygame.Surface((layer_size, layer_size), pygame.SRCALPHA)
+        gate_layer = design.ring_face(outer_radius, ring_radius, inner_radius, pad).copy()
         local_center = (pad, pad)
-
-        pygame.draw.circle(gate_layer, (122, 128, 138), local_center, outer_radius)
-        pygame.draw.circle(gate_layer, (74, 81, 91), local_center, outer_radius - 16)
-        pygame.draw.circle(gate_layer, (142, 148, 158), local_center, ring_radius + 14, 24)
-        pygame.draw.circle(gate_layer, (25, 33, 43), local_center, inner_radius)
-
-        # Metallic bevel highlights and shadows.
-        outer_highlight = pygame.Rect(
-            local_center[0] - outer_radius,
-            local_center[1] - outer_radius,
-            outer_radius * 2,
-            outer_radius * 2,
-        )
-        pygame.draw.arc(gate_layer, (236, 242, 255, 80), outer_highlight, math.radians(210), math.radians(330), 6)
-        pygame.draw.arc(gate_layer, (10, 14, 20, 120), outer_highlight, math.radians(30), math.radians(140), 10)
-        ring_rect = pygame.Rect(local_center[0] - ring_radius, local_center[1] - ring_radius, ring_radius * 2, ring_radius * 2)
-        pygame.draw.arc(gate_layer, (225, 234, 248, 70), ring_rect, math.radians(195), math.radians(315), 4)
-        pygame.draw.arc(gate_layer, (5, 9, 15, 130), ring_rect, math.radians(8), math.radians(132), 6)
-
+        old_clip = self.screen.get_clip()
+        self.screen.set_clip(self.left_view_rect)
+        shadow = pygame.Rect(0,0,int(outer_radius*1.95),int(outer_radius*.24))
+        shadow.center = (center[0],center[1]+int(outer_radius*.96))
+        pygame.draw.ellipse(self.screen,(6,12,15),shadow)
+        # Recessed support base.
+        base = pygame.Rect(center[0]-int(outer_radius*.66),center[1]+int(outer_radius*.82),int(outer_radius*1.32),int(outer_radius*.13))
+        pygame.draw.rect(self.screen,(42,55,59),base,border_radius=4)
+        pygame.draw.rect(self.screen,(96,117,115),base,2,border_radius=4)
         self._draw_ring_symbols(gate_layer, local_center, ring_radius, self.ring_angle, now)
         self._draw_chevrons(gate_layer, local_center, outer_radius - 20, now)
 
@@ -1776,18 +1705,19 @@ class StargateApp:
         if self.iris_angle > 0.005:
             self._draw_iris(gate_layer, local_center, inner_radius - 2, self.iris_angle, now)
 
-        tilt_factor = 0.84
+        tilt_factor = 0.90
         tilt_size = (layer_size, max(1, int(layer_size * tilt_factor)))
         gate_tilt = pygame.transform.smoothscale(gate_layer, tilt_size)
 
         # Side thickness pass.
-        side = gate_tilt.copy()
-        side.fill((45, 48, 55, 255), special_flags=pygame.BLEND_RGBA_MULT)
+        side = design.ring_side(outer_radius, ring_radius, inner_radius, pad)
         side_rect = side.get_rect(center=(center[0] + int(outer_radius * 0.06), center[1] + int(outer_radius * 0.07)))
         self.screen.blit(side, side_rect)
 
         gate_rect = gate_tilt.get_rect(center=center)
         self.screen.blit(gate_tilt, gate_rect)
+        self.screen.set_clip(old_clip)
+        design.draw_gate_hud(self, now)
 
     def _draw_ring_symbols(
         self, target: pygame.Surface, center: Tuple[int, int], radius: int, extra_angle: float, now: float
@@ -1849,81 +1779,17 @@ class StargateApp:
                 target.blit(glow, (px - 12, py - 12))
 
     def _draw_chevrons(self, target: pygame.Surface, center: Tuple[int, int], radius: int, now: float) -> None:
-        cx, cy = center
-        chevron_count = 9
-
         actuate_blend = 0.0
         if self.state == "DIALING" and self.dial_phase == "CHEVRON_ACTUATE":
             span_ms = max(1, self.top_chevron_anim_until - self.chevron_phase_started_at)
-            t = max(0.0, min(1.0, (now * 1000.0 - self.chevron_phase_started_at) / span_ms))
-            actuate_blend = 1.0 - abs(2.0 * t - 1.0)
-
-        # Which chevron position is currently encoding (about to lock).
-        actuating_pos = CHEVRON_LOCK_ORDER[min(self.locked_count, chevron_count - 1)]
-        locked_positions = set(CHEVRON_LOCK_ORDER[: self.locked_count])
-
-        half_w = int(radius * 0.118)   # half-width of chevron base
-        depth = int(radius * 0.160)    # how deep the tip extends toward center
-
-        for i in range(chevron_count):
-            angle = math.radians(-90 + i * (360 / chevron_count))
-
-            # Radial unit vector (outward from gate center toward chevron).
-            rdx = math.cos(angle)
-            rdy = math.sin(angle)
-            # Perpendicular / tangential unit vector.
-            pdx = -rdy
-            pdy = rdx
-
-            # Base centre of the chevron on the gate outer ring.
-            bx = cx + rdx * radius
-            by = cy + rdy * radius
-
-            # Plunge animation: the chevron that is about to lock moves inward.
-            if i == actuating_pos and actuate_blend > 0.0:
-                plunge = 15.0 * actuate_blend
-                bx -= rdx * plunge
-                by -= rdy * plunge
-
-            # Build the arrowhead polygon pointing toward gate centre.
-            tip_x = bx - rdx * depth
-            tip_y = by - rdy * depth
-            # Two base corners, slightly offset outward so the base doesn't clip the ring.
-            bl_x = bx - pdx * half_w + rdx * 5
-            bl_y = by - pdy * half_w + rdy * 5
-            br_x = bx + pdx * half_w + rdx * 5
-            br_y = by + pdy * half_w + rdy * 5
-
-            points = [(int(tip_x), int(tip_y)), (int(bl_x), int(bl_y)), (int(br_x), int(br_y))]
-
-            lit = i in locked_positions
-            is_actuating = (i == actuating_pos and actuate_blend > 0.08)
-
-            # Drop shadow.
-            shadow_pts = [(px + 2, py + 3) for px, py in points]
-            pygame.draw.polygon(target, (12, 10, 8), shadow_pts)
-
-            # Chevron body.
-            body_color = (255, 150, 46) if (lit or is_actuating) else (108, 84, 52)
-            pygame.draw.polygon(target, body_color, points)
-            pygame.draw.polygon(target, (32, 26, 16), points, 2)
-
-            if lit or is_actuating:
-                # Inner bright highlight — a smaller similar triangle.
-                inset = 0.44
-                ibl_x = tip_x + (bl_x - tip_x) * inset
-                ibl_y = tip_y + (bl_y - tip_y) * inset
-                ibr_x = tip_x + (br_x - tip_x) * inset
-                ibr_y = tip_y + (br_y - tip_y) * inset
-                inner = [(int(tip_x + rdx * (-2)), int(tip_y + rdy * (-2))), (int(ibl_x), int(ibl_y)), (int(ibr_x), int(ibr_y))]
-                pygame.draw.polygon(target, (255, 210, 130), inner)
-
-                # Glow halo.
-                glow_surf = pygame.Surface(target.get_size(), pygame.SRCALPHA)
-                glow_a = int(110 * (0.7 + 0.3 * actuate_blend)) if is_actuating else 80
-                pygame.draw.circle(glow_surf, (255, 168, 62, glow_a), (int(tip_x), int(tip_y)), half_w + 4)
-                pygame.draw.circle(glow_surf, (255, 210, 130, glow_a // 2), (int(tip_x), int(tip_y)), half_w + 10)
-                target.blit(glow_surf, (0, 0))
+            t = max(0.0, min(1.0, (now*1000-self.chevron_phase_started_at)/span_ms))
+            actuate_blend=1.0-abs(2*t-1)
+        active=CHEVRON_LOCK_ORDER[min(self.locked_count,8)]
+        locked=set(CHEVRON_LOCK_ORDER[:self.locked_count])
+        for i in range(9):
+            design.chevron(target,center,radius,math.radians(-90+i*40),
+                           i in locked or (i==active and actuate_blend>.08),
+                           15*actuate_blend if i==active else 0)
 
     def _draw_wormhole(self, target: pygame.Surface, center: Tuple[int, int], radius: int, now: float) -> None:
         cx, cy = center
@@ -2009,238 +1875,11 @@ class StargateApp:
             idc_surf = self.font_md.render(idc_display, True, (255, 220, 100))
             target.blit(idc_surf, idc_surf.get_rect(center=(cx, cy)))
 
-    def _draw_event_horizon(
-        self, target: pygame.Surface, center: Tuple[int, int], radius: int, now: float, alpha: int = 255
-    ) -> None:
-        """Render the shimmering blue event-horizon 'puddle' effect."""
-        cx, cy = center
-
-        # Radial gradient: lighter teal centre, darker deep-blue edge.
-        step = 3
-        for r in range(radius, 0, -step):
-            blend = r / radius  # 1 at edge, 0 at centre
-            rr = int(10 + 28 * blend)
-            gg = int(148 + 44 * blend)
-            bb = int(205 + 45 * (1.0 - blend * 0.15))
-            if alpha < 255:
-                surf = pygame.Surface((r * 2 + 2, r * 2 + 2), pygame.SRCALPHA)
-                pygame.draw.circle(surf, (rr, gg, bb, alpha), (r + 1, r + 1), r)
-                target.blit(surf, (cx - r - 1, cy - r - 1))
-            else:
-                pygame.draw.circle(target, (rr, gg, bb), (cx, cy), r)
-
-        if alpha < 200:
-            return
-
-        overlay = pygame.Surface(target.get_size(), pygame.SRCALPHA)
-
-        # Animated concentric ripple rings expanding from centre.
-        for i in range(6):
-            phase = (now * 0.55 + i / 6.0) % 1.0
-            r = int(radius * 0.97 * phase)
-            if r < 4:
-                continue
-            fade = 1.0 - phase
-            ring_alpha = int(95 * fade * (0.55 + 0.45 * math.sin(now * 1.7 + i * 1.1)))
-            rw = max(1, int(radius * 0.028))
-            pygame.draw.circle(overlay, (165, 228, 255, ring_alpha), (cx, cy), r, rw)
-
-        # Rotating arc shimmer (light playing on the water surface).
-        for i in range(5):
-            base_a = math.radians(now * 48 + i * 72)
-            span = math.radians(28 + 14 * math.sin(now * 0.6 + i))
-            arc_r = int(radius * (0.28 + 0.48 * ((i % 3) / 2.0)))
-            if arc_r > 5:
-                rect = pygame.Rect(cx - arc_r, cy - arc_r, arc_r * 2, arc_r * 2)
-                pygame.draw.arc(overlay, (200, 242, 255, 38), rect, base_a, base_a + span, 2)
-
-        target.blit(overlay, (0, 0))
-
-        # Bright vortex core.
-        core_pulse = 0.5 + 0.5 * math.sin(now * 3.1)
-        core_r = max(2, int(radius * (0.075 + 0.03 * core_pulse)))
-        pygame.draw.circle(target, (205, 242, 255), (cx, cy), core_r)
-        pygame.draw.circle(target, (240, 252, 255), (cx, cy), max(1, core_r // 2))
-
-        # Off-centre specular highlight (upper-left, like a light source above the gate).
-        spec_surf = pygame.Surface(target.get_size(), pygame.SRCALPHA)
-        spec_pulse = 0.45 + 0.55 * (0.5 + 0.5 * math.sin(now * 1.05 + 0.8))
-        spec_x = cx - int(radius * 0.21)
-        spec_y = cy - int(radius * 0.26)
-        spec_r = max(3, int(radius * 0.20 * spec_pulse))
-        pygame.draw.circle(spec_surf, (255, 255, 255, 30), (spec_x, spec_y), spec_r)
-        target.blit(spec_surf, (0, 0))
+    def _draw_event_horizon(self, target: pygame.Surface, center: Tuple[int, int], radius: int, now: float, alpha: int = 255) -> None:
+        design.draw_water(target, center, radius, now, alpha)
 
     def _draw_console(self, now: float) -> None:
-        panel_rect = self.panel_rect
-        panel_shadow = pygame.Surface(self.screen.get_size(), pygame.SRCALPHA)
-        pygame.draw.rect(
-            panel_shadow,
-            (0, 0, 0, 140),
-            panel_rect.move(7, 8),
-            border_radius=20,
-        )
-        self.screen.blit(panel_shadow, (0, 0))
-        pygame.draw.rect(self.screen, (13, 17, 23), panel_rect, border_radius=18)
-        pygame.draw.rect(self.screen, (43, 56, 74), panel_rect, width=2, border_radius=18)
-        pygame.draw.rect(self.screen, (20, 27, 35), panel_rect.inflate(-8, -8), border_radius=16)
-        gloss = pygame.Surface(self.screen.get_size(), pygame.SRCALPHA)
-        gloss_rect = panel_rect.inflate(-16, -20)
-        pygame.draw.rect(gloss, (255, 255, 255, 18), gloss_rect, border_radius=14)
-        pygame.draw.rect(gloss, (0, 0, 0, 40), gloss_rect.move(0, 16), border_radius=14)
-        self.screen.blit(gloss, (0, 0))
-
-        pad_x = panel_rect.left + 26
-        panel_right = panel_rect.right - 26
-        content_w = panel_right - pad_x
-        preset_top = self.preset_buttons[0].rect.top if self.preset_buttons else panel_rect.bottom
-        dhd_top = self.dhd.center[1] - self.dhd.outer_radius
-        info_bottom = min(preset_top - 10, dhd_top - 12)
-
-        title_y = panel_rect.top + 18
-        title = self.font_lg.render("STARGATE COMMAND", True, (215, 227, 245))
-        subtitle = self.font_sm.render("Dialing Computer + DHD", True, (148, 170, 198))
-        self.screen.blit(title, (pad_x, title_y))
-        self.screen.blit(subtitle, (pad_x + 2, title_y + 40))
-
-        y = title_y + 72
-        # Destination info panel — shown when connected to a known address.
-        if self.state == "CONNECTED" and y < info_bottom:
-            dest_name = next(
-                (name for name, addr in KNOWN_ADDRESSES.items() if addr == self.current_address),
-                None,
-            )
-            info = DESTINATION_INFO.get(dest_name or "", {})
-            if dest_name and info:
-                # Coloured header bar.
-                header_text = f"DESTINATION: {dest_name.upper()}"
-                header_surf = self.font_md.render(header_text, True, (80, 220, 120))
-                self.screen.blit(header_surf, (pad_x, y))
-                y += header_surf.get_height() + 4
-                for key, val in info.items():
-                    if y >= info_bottom:
-                        break
-                    threat_color = (255, 80, 60) if val in {"HIGH", "EXTREME"} else (255, 208, 80) if val == "MODERATE" else (180, 220, 180)
-                    label_col = (148, 170, 198)
-                    line = self._truncate_text(self.font_sm, f"{key.upper()}: {val}", content_w)
-                    col = threat_color if key == "threat" else label_col
-                    self.screen.blit(self.font_sm.render(line, True, col), (pad_x, y))
-                    y += self.font_sm.get_height() + 2
-                y += 6
-
-        if y < info_bottom:
-            self.screen.blit(
-                self.font_md.render("Address Glyphs:", True, (255, 208, 148)),
-                (pad_x, y),
-            )
-            y += self.font_md.get_height() + 2
-
-        glyph_string = "".join(self.glyph_chars[i] for i in self.entered_symbols)
-        if y < info_bottom:
-            if glyph_string:
-                glyph_surface = self._render_text_safe(
-                    self.glyph_font_md,
-                    glyph_string,
-                    (255, 222, 183),
-                    fallback_text=" ".join(f"{i + 1:02d}" for i in self.entered_symbols),
-                    fallback_font=self.font_md,
-                )
-                if glyph_surface.get_width() > content_w:
-                    glyph_fallback = self._truncate_text(
-                        self.font_md,
-                        " ".join(f"{i + 1:02d}" for i in self.entered_symbols),
-                        content_w,
-                    )
-                    glyph_surface = self.font_md.render(glyph_fallback, True, (255, 222, 183))
-                self.screen.blit(glyph_surface, (pad_x, y))
-                y += glyph_surface.get_height() + 6
-            else:
-                empty_surface = self.font_sm.render("<empty>", True, (166, 185, 206))
-                self.screen.blit(empty_surface, (pad_x, y + 2))
-                y += empty_surface.get_height() + 6
-
-        parts = []
-        for pos, sym in enumerate(self.entered_symbols):
-            tag = f"{sym + 1:02d}"
-            if pos == len(self.entered_symbols) - 1:
-                tag += "(PoO)"
-            parts.append(tag)
-        index_text = " ".join(parts) if parts else "-"
-        index_line = self._truncate_text(self.font_sm, f"Glyphs: {index_text}", content_w)
-        if y < info_bottom:
-            self.screen.blit(
-                self.font_sm.render(index_line, True, (166, 185, 206)),
-                (pad_x, y),
-            )
-            y += self.font_sm.get_height() + 4
-
-        status_lines = self._wrap_text(
-            self.font_sm,
-            f"Status: {self.status}",
-            content_w,
-            max_lines=2,
-        )
-        for line in status_lines:
-            if y + self.font_sm.get_height() > info_bottom:
-                break
-            self.screen.blit(self.font_sm.render(line, True, (170, 190, 214)), (pad_x, y))
-            y += self.font_sm.get_height() + 2
-
-        if self.hovered_symbol is not None and y + self.font_sm.get_height() <= info_bottom:
-            hover_line = self._truncate_text(
-                self.font_sm,
-                f"Hovered symbol: {self.hovered_symbol + 1:02d}",
-                content_w,
-            )
-            self.screen.blit(self.font_sm.render(hover_line, True, (248, 205, 147)), (pad_x, y))
-            y += self.font_sm.get_height() + 2
-
-        for btn in self.preset_buttons:
-            if btn.action == "random":
-                self._draw_pill(btn, (80, 55, 18), (255, 210, 120), hover=btn.rect.collidepoint(pygame.mouse.get_pos()))
-            else:
-                self._draw_pill(btn, (43, 72, 106), (214, 233, 255), hover=btn.rect.collidepoint(pygame.mouse.get_pos()))
-
-        symbol_stage: Dict[int, int] = {}
-        for sym in self.entered_symbols:
-            symbol_stage[sym] = max(symbol_stage.get(sym, 0), 1)
-        for i, sym in enumerate(self.current_address):
-            if i < self.locked_count:
-                symbol_stage[sym] = 2
-
-        connected = self.state == "CONNECTED"
-        pulse = 0.5 + 0.5 * math.sin(now * 2.8)
-        self.dhd.draw(
-            self.screen,
-            hovered_symbol=self.hovered_symbol,
-            symbol_stage=symbol_stage,
-            pulse=pulse,
-            connected=connected,
-        )
-        self._draw_dhd_ripples(now)
-
-        for btn in self.controls:
-            hover = btn.rect.collidepoint(pygame.mouse.get_pos())
-            fill = (89, 56, 34) if not hover else (124, 74, 43)
-            text = (255, 226, 194)
-            self._draw_pill(btn, fill, text, hover=hover)
-
-        hints = [
-            "Center = DIAL  |  I: Iris  |  Tab: Dial Log",
-            "1-9: symbols  |  F1-F4: presets  |  IDC code: 314",
-            "Enter: DIAL | Backspace: BACK | Del: CLEAR | Esc: CLOSE",
-        ]
-        hint_line_h = self.font_sm.get_height() + 2
-        hints_total_h = len(hints) * hint_line_h
-        hint_bottom = self.controls[0].rect.top - 8 if self.controls else panel_rect.bottom - 8
-        y = max(info_bottom + 8, hint_bottom - hints_total_h)
-        for line in hints:
-            if y + hint_line_h > hint_bottom:
-                break
-            line_text = self._truncate_text(self.font_sm, line, content_w)
-            text = self.font_sm.render(line_text, True, (145, 164, 188))
-            self.screen.blit(text, (pad_x, y))
-            y += hint_line_h
+        design.draw_console(self, now)
 
     def _draw_pill(
         self,
